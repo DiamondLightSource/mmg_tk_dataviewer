@@ -39,6 +39,10 @@ dataviewer-qt = "mmg_qt_dataviewer:cli_run"
 
 [project.optional-dependencies]
 
+3d = [  # 3D isosurface in the Qt MSMapper window
+    "pyqtgraph>=0.13.7",
+    "PyOpenGL",
+]
 dev = [
     "pytest",
     "scipy-stubs>=1.15.3.0",

@@ -20,6 +20,7 @@ TEXT_SETTINGS = {
     C.metadata_label: 'Metadata label',
     C.scan_title: 'Plot title',
     C.default_metadata: 'Default metadata',
+    C.msmapper_output: 'Output file',
 }
 BOOL_SETTINGS = {C.image_log: 'Log scale', C.image_flip_y: 'Flip y', C.image_flip_x: 'Flip x'}
 # config name: label, for settings stored as JSON (dicts and lists)
@@ -55,6 +56,10 @@ class ConfigEditor(QtWidgets.QMainWindow):
         layout.addWidget(card(layout=fields(C.scan_title, C.metadata_label, C.plot_marker, C.plot_linestyle),
                               title='Plots'))
         layout.addWidget(card(layout=images, title='Images'))
+        self.text[C.msmapper_output].setToolTip(
+            'Automatic msmapper output file name, in the processing folder.\n'
+            '{scans} is 1234 or 1234-1240; {first} and {last} are the first and last scan numbers')
+        layout.addWidget(card(layout=fields(C.msmapper_output), title='MSMapper'))
         layout.addWidget(card(layout=advanced, title='Advanced'))
         layout.addStretch()
         layout.addLayout(row(None, button('Apply', self.update_config, self),

@@ -338,3 +338,269 @@ def test_xmcd_visualiser(app, xas_experiment, config):
     window.browser.pairRequested.emit()
     assert len(window.pairs) == 3
     window.close()
+
+
+def make_msmapper_volume(filename: str):
+    """Write an msmapper output file: a Gaussian peak at (0, 0, 2) of a cubic a=4A cell, at 8 keV"""
+    import h5py
+    import numpy as np
+    h = np.linspace(-0.05, 0.05, 41)
+    k = np.linspace(-0.05, 0.05, 41)
+    l = np.linspace(1.95, 2.05, 41)
+    hh, kk, ll = np.meshgrid(h, k, l, indexing='ij')
+    peak = 1e13 * np.exp(-(hh ** 2 + kk ** 2 + (ll - 2) ** 2) / (2 * 0.01 ** 2))
+    volume = peak + np.random.default_rng(1).uniform(0.5, 1.5, hh.shape) * 1e8
+    with h5py.File(filename, 'w') as nx:
+        space = nx.create_group('processed/reciprocal_space')
+        space['h-axis'], space['k-axis'], space['l-axis'] = h, k, l
+        space['volume'], space['weight'] = volume, np.ones_like(volume)
+        entry = nx.create_group('entry0')
+        entry['scan_command'] = 'scan hkl [0, 0, 1.95] [0, 0, 2.05] [0, 0, 0.0025] pil 1'
+        entry['sample/name'] = 'test crystal'
+        entry['sample/unit_cell'] = [[4., 4., 4., 90., 90., 90.]]
+        entry['sample/beam/incident_energy'] = 8.
+        entry['instrument/temperature_controller/Tsample'] = 300.
+        detector = entry.create_group('instrument/pil')
+        detector.attrs['NX_class'] = 'NXdetector'
+        detector['module/fast_pixel_direction'] = 0.172
+        detector['transformations/origin_offset'] = 565.
+
+
+def test_msmapper_analysis(tmp_path):
+    """Peak, cuts, fits, |Q| and two-theta of a volume, and saving them back to the file"""
+    import h5py
+    from mmg_qt_dataviewer.msmapper import analysis as a
+
+    filename = str(tmp_path / '1_workflows_msmapper.nxs')
+    make_msmapper_volume(filename)
+    result = a.analyse(a.load_volume(filename))
+    assert result.is_peak
+    assert result.max_index == (20, 20, 20)
+    assert np.allclose(result.peak_position, [0, 0, 2])
+    assert set(result.fits) == {'h', 'k', 'l', 'q', 'tth'}
+    assert result.fits['l'].results()['center'] == pytest.approx(2, abs=1e-3)
+    # Q includes 2pi: |Q| = 2pi * 2 / 4A, and two-theta for d = 2A at 8 keV
+    assert result.fits['q'].results()['center'] == pytest.approx(np.pi, abs=0.01)
+    assert result.fits['tth'].results()['center'] == pytest.approx(45.59, abs=0.1)
+    assert result.image(0).shape == (41, 41)
+    assert len(result.fit_table()) == 5
+    a.save_analysis(result)
+    a.save_analysis(result)  # replaces the earlier analysis
+    with h5py.File(filename) as nx:
+        assert nx['analysis/l_axis/fit'].shape == (41,)
+        assert 'peak_fit' in nx['analysis']
+
+    bean = a.Inputs(region=a.parse_list('[1, 2, 3, 4]')).bean(['1.nxs'], 'out.nxs', step=[0.001, 0.002, 0.003])
+    assert bean['step'] == [0.001, 0.002, 0.003] and bean['region'] == [1, 2, 3, 4]
+    assert 'start' not in bean and 'thirdAxis' not in bean
+    assert a.Inputs(step=[0.01]).bean(['1.nxs'], 'out.nxs', step=[0.001])['step'] == [0.01]
+    with pytest.raises(ValueError):
+        a.Inputs().bean(['1.nxs'], 'out.nxs')
+    assert a.parse_list(' ') is None and a.parse_list('1 0 0') == [1., 0., 0.]
+    assert a.parse_parameters(' ') is None
+    assert a.parse_parameters('p1_center=2, bkg_slope = 0;') == {'p1_center': 2., 'bkg_slope': 0.}
+    for bad in ('p1_center', 'p1_center=two', '=2'):
+        with pytest.raises(ValueError):
+            a.parse_parameters(bad)
+    assert a.output_path('/p', [5, 6, 9]) == '/p/5-9_workflows_msmapper.nxs'
+    assert a.output_path('/p', [5], '{first}_{last}_{scans}.nxs') == '/p/5_5_5.nxs'
+    with pytest.raises(ValueError):
+        a.output_path('/p', [5], '{scan}.nxs')
+    assert np.allclose(result.volume.step, 0.0025)  # make_msmapper_volume: 41 points over 0.1 r.l.u.
+    assert 'Step (voxel size): dh, dk, dl = (0.0025, 0.0025, 0.0025)' in result.summary()
+
+    # voxel indexes -> Cartesian Q, for the 3D isosurface
+    v = result.volume
+    ends = a.voxel_coordinates(v, [[0, 0, 0], [40, 40, 40], [20, 20, 20]])
+    q = 2 * np.pi / 4  # a* of a cubic a=4A cell
+    assert np.allclose(np.abs(ends[0]), [0.05 * q, 0.05 * q, 1.95 * q])
+    assert np.allclose(np.abs(ends[1]), [0.05 * q, 0.05 * q, 2.05 * q])
+    assert np.linalg.norm(ends[2]) == pytest.approx(np.pi)
+    assert a.coordinate_label(v) == 'Qx, Qy, Qz (Å⁻¹)'
+    levels = [level for _, level in a.iso_levels(result)]
+    assert levels == sorted(levels, reverse=True) and levels[0] == pytest.approx(0.5 * v.volume.max())
+    assert a.default_step((41, 41, 41)) == 1 and a.default_step((300, 300, 300), 2_000_000) == 3
+
+    # slices through the volume
+    assert a.slice_range(41, 20, 1) == slice(20, 21) and a.slice_range(41, 20, 3) == slice(19, 22)
+    assert a.slice_range(41, 0, 5) == slice(0, 5) and a.slice_range(41, 40, 5) == slice(36, 41)
+    assert a.slice_range(10, 5, 100) == slice(0, 10)
+    s = a.volume_slice(result, 2, 20)  # l = 2, through the peak
+    assert s.image.shape == s.x.shape == s.y.shape == (41, 41)
+    assert np.allclose(s.image, v.volume[:, :, 20]) and s.title == 'l = 2'
+    assert np.unravel_index(s.image.argmax(), s.image.shape) == (20, 20)
+    s3 = a.volume_slice(result, 0, 20, width=3)
+    assert np.allclose(s3.image, v.volume[19:22].sum(axis=0)) and '3 slices summed' in s3.title
+    sq = a.volume_slice(result, 2, 20, q=True)  # cubic a=4: Qx = 2pi/4 h
+    assert np.allclose(sq.x[:, 0], 2 * np.pi / 4 * v.axes[0]) and sq.xlabel.startswith('Q$_x$')
+    assert sq.position == 'Qz = 3.142 Å⁻¹' and 'not a plane' not in sq.title
+
+    # non-orthogonal cells: Q = B.hkl (Busing & Levy), so |a*| = |b*| = 4pi / (sqrt(3) a) for hexagonal
+    import dataclasses
+    hexagonal = dataclasses.replace(v, unit_cell=np.array([3., 3., 5., 90., 90., 120.]))
+    astar, bstar, cstar = a.q_matrix(hexagonal)
+    assert np.linalg.norm(astar) == pytest.approx(4 * np.pi / (np.sqrt(3) * 3))
+    assert np.linalg.norm(bstar) == pytest.approx(np.linalg.norm(astar))
+    assert np.allclose(cstar, [0, 0, 2 * np.pi / 5]) and astar[1] == astar[2] == 0
+    hex_result = a.analyse(hexagonal, fit=False)
+    assert 'not a plane' not in a.volume_slice(hex_result, 2, 20, q=True).title  # constant l is constant Qz
+    assert 'not a plane of constant Qx' in a.volume_slice(hex_result, 0, 20, q=True).title
+
+
+FAKE_MSMAPPER = '''
+import sys, json
+import numpy as np
+import h5py
+bean = json.load(open(sys.argv[sys.argv.index('-bean') + 1]))
+print('fake msmapper', bean['outputMode'])
+if bean['outputMode'] == 'Coords_HKL':
+    with h5py.File(bean['output'], 'w') as nx:
+        nx['processed/reciprocal_space/coordinates'] = [[0.001 * n, 0, 2] for n in range(len(bean['pixelIndexes']))]
+else:
+    make_msmapper_volume(bean['output'])
+'''
+
+
+@pytest.fixture
+def exec_path(tmp_path):
+    """A folder that can run scripts: tmp_path, or a temporary folder in tests/ if /tmp is mounted noexec"""
+    import pathlib
+    import tempfile
+    probe = tmp_path / 'probe.sh'
+    probe.write_text('#!/bin/sh\n')
+    probe.chmod(0o755)
+    if os.access(probe, os.X_OK):  # False on a noexec filesystem
+        yield tmp_path
+        return
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as folder:
+        yield pathlib.Path(folder)
+
+
+def test_msmapper_window(app, experiment, config, tmp_path, exec_path):
+    """Run a fake msmapper from the window: pixel step, then the volume, then the analysis"""
+    import sys
+    import inspect
+    from mmg_qt_dataviewer.msmapper import MsMapperWindow
+    from mmg_qt_dataviewer.processing import processing_menu
+
+    assert 'MSMapper' in processing_menu(None, config, lambda: experiment)
+    fake = exec_path / 'msmapper'
+    fake.write_text(f"#!{sys.executable}\n{inspect.getsource(make_msmapper_volume)}\n{FAKE_MSMAPPER}")
+    fake.chmod(0o755)
+    window = MsMapperWindow(config, [1001, 1002], experiment)
+    window.correct.setChecked(False)  # the generated scans aren't i16 files
+    window.msmapper.setText(str(fake))
+    window.proc_dir.setText(str(tmp_path / 'processing'))
+    questions = []
+    window.ask = lambda question, action: questions.append(action) or answer
+    answer = False  # don't create the missing processing folder
+    window.run()
+    assert questions == ['Create folder'] and window.process is None
+    assert not os.path.exists(tmp_path / 'processing')
+    answer = True
+    window.run()
+    for _ in range(5):  # pixel step, then the volume
+        if window.process is None:
+            break
+        assert window.process.waitForFinished(60000), window.console.toPlainText()
+        app.processEvents()
+    output = str(tmp_path / 'processing' / '1001-1002_workflows_msmapper.nxs')
+    assert os.path.isfile(output), window.console.toPlainText()
+    assert window.result is not None and window.result.is_peak, window.console.toPlainText()
+    assert window.result.volume.filename == output
+    assert 'Pixel step' in window.console.toPlainText()
+    assert os.path.isfile(str(tmp_path / 'processing' / '1001-1002_workflows_msmapper_bean.json'))
+    assert window.table.rowCount() == 5
+    assert window.step_label.text().startswith('Step: dh, dk, dl = (') and 'pixel step' in window.step_label.text()
+    # multipeakfit options: make_msmapper_volume's peak is a Gaussian with sigma 0.01
+    window.n_peaks.setValue(1)
+    window.peak_model.setCurrentText('gaussian')
+    window.background_model.setCurrentText('linear')
+    window.fit_method.setCurrentIndex(window.fit_method.findData('nelder'))
+    window.fix_parameters.setText('p1_sigma=0.01')
+    window.reanalyse()
+    options = window.result.fit_options
+    assert (options['npeaks'], options['model'], options['background'], options['method']) == \
+           (1, 'gaussian', 'linear', 'nelder')
+    assert options['fix_parameters'] == {'p1_sigma': 0.01} and options['initial_parameters'] is None
+    assert window.result.fits['l'].results()['p1_sigma'] == pytest.approx(0.01)
+    assert window.table.rowCount() == 5
+    window.peak_power.setText('strong')
+    with pytest.raises(ValueError, match='Peak power'):
+        window.reanalyse()
+    window.peak_power.clear()
+    window.fit.setChecked(False)
+    assert not window.peak_model.isEnabled()
+    window.fit.setChecked(True)
+    questions.clear()
+    answer = False  # don't overwrite the output
+    window.run()
+    assert questions == ['Overwrite'] and window.process is None
+    assert window.plots['Cuts'].ax.get_lines()
+    window.log_scale['Images'].setChecked(True)
+    slices = window.slices
+    assert slices.axis.currentText() == 'l' and slices.index.value() == 20  # starts at the peak
+    assert slices.coordinates.currentText() == 'HKL' and slices.plot.ax.collections
+    slices.coordinates.setCurrentIndex(1)  # Q
+    assert [slices.axis.itemText(i) for i in range(3)] == ['Qx', 'Qy', 'Qz']
+    assert slices.value.text() == 'Qz = 3.142 Å⁻¹'
+    slices.axis.setCurrentIndex(0)
+    slices.n_sum.setValue(41)  # the whole volume: the slider can only be in the middle
+    assert (slices.slider.minimum(), slices.slider.maximum(), slices.index.value()) == (20, 20, 20)
+    slices.n_sum.setValue(5)
+    assert (slices.slider.minimum(), slices.slider.maximum()) == (2, 38)
+    slices.n_sum.setValue(3)
+    slices.colormap.setCurrentText('Greys')
+    slices.vmin.setText('1e8')
+    slices.log.setChecked(True)
+    slices.slider.setValue(5)
+    assert slices.index.value() == 5 and not slices.error.text()
+    assert slices.plot.ax.get_xlabel().startswith('Q$_y$') and '3 slices summed' in slices.plot.ax.get_title()
+    slices.vmax.setText('lots')
+    slices.redraw()
+    assert 'should be a number' in slices.error.text()
+    slices.coordinates.setCurrentIndex(0)  # still redraws, with an automatic maximum
+    assert slices.axis.currentText() == 'h' and slices.value.text().startswith('h = ')
+    assert slices.plot.ax.get_xlabel().startswith('k-axis') and 'should be a number' in slices.error.text()
+    slices.vmax.clear()
+    slices.redraw()
+    assert not slices.error.text()
+    window.save_analysis()
+    window.tabs.setCurrentWidget(window.tab3d)  # the 3D view, or the install hint without pyqtgraph
+    app.processEvents()
+    window.close()
+
+
+def test_msmapper_3d(app, tmp_path):
+    """Isosurface mesh of the volume (needs the optional pyqtgraph extra), and the 3D tab without pyqtgraph"""
+    pytest.importorskip('pyqtgraph')
+    from mmg_qt_dataviewer.msmapper import analysis as a, view3d
+
+    filename = str(tmp_path / '1_workflows_msmapper.nxs')
+    make_msmapper_volume(filename)
+    result = a.analyse(a.load_volume(filename), fit=False)
+    verts, faces = view3d.compute_mesh(result, 0.5 * result.volume.volume.max())
+    assert len(faces) > 0
+    assert np.linalg.norm(verts.mean(axis=0)) == pytest.approx(np.pi, abs=0.01)  # centred on (0, 0, 2)
+    assert np.ptp(verts, axis=0).max() < 0.1  # a small surface around the peak
+    assert len(view3d.compute_mesh(result, 2 * result.volume.volume.max())[1]) == 0
+    assert view3d.volume_edges(result.volume).shape == (24, 3)
+    try:
+        widget = view3d.Isosurface3D()
+    except Exception as e:  # no OpenGL offscreen
+        pytest.skip(f"OpenGL unavailable: {e}")
+    widget.set_result(result)
+    assert widget.levels.count() == len(a.iso_levels(result))
+    widget.opacity.setValue(50)
+    widget.step.setValue(2)
+
+
+def test_msmapper_3d_hint(app, config, monkeypatch):
+    """Without pyqtgraph the 3D tab shows how to install it"""
+    from mmg_qt_dataviewer.msmapper import MsMapperWindow, view3d
+    monkeypatch.setattr(view3d, 'available', lambda: False)
+    window = MsMapperWindow(config)
+    window.tabs.setCurrentWidget(window.tab3d)
+    assert window.view3d is None
+    assert 'pip install' in window.tab3d.findChild(QtWidgets.QLabel).text()
+    window.close()

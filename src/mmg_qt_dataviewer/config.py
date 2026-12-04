@@ -24,6 +24,8 @@ class C(beamline_config.C):
     current_dir = 'current_dir'
     current_proc = 'current_proc'
     current_nb = 'current_nb'
+    msmapper_path = 'msmapper_path'  # msmapper executable
+    msmapper_output = 'msmapper_output'  # format of the automatic msmapper output file name
 
 
 CONFIG = {
@@ -37,6 +39,7 @@ CONFIG = {
     C.plot_marker: None,
     C.plot_linestyle: None,
     C.default_colormap: 'twilight',
+    C.msmapper_output: '{scans}_workflows_msmapper.nxs',  # as msmapper.analysis.OUTPUT_FORMAT
 }
 
 

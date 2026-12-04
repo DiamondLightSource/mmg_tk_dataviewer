@@ -1,5 +1,5 @@
 """
-Processing menu: multi-scan analysis, XMCD, scripts, notebooks, terminals and jupyter
+Processing menu: multi-scan analysis, XMCD, MSMapper, scripts, notebooks, terminals and jupyter
 """
 import os
 
@@ -57,6 +57,7 @@ def processing_menu(parent, config: dict, folder_getter, files_getter=lambda: []
     """Processing menu items, using functions that return the current folder, selected files and plot axes"""
     from .multi_scan import MultiScanAnalysis
     from .xmcd import XMCDVisualiser
+    from .msmapper import MsMapperWindow
     from .editors import PythonEditor
 
     def scan_numbers():
@@ -68,6 +69,7 @@ def processing_menu(parent, config: dict, folder_getter, files_getter=lambda: []
     return {
         'Multi-Scan': lambda: show_window(MultiScanAnalysis(config, scan_numbers(), folder=folder_getter())),
         'XMCD Visualiser': lambda: show_window(XMCDVisualiser(config, scan_numbers(), folder=folder_getter())),
+        'MSMapper': lambda: show_window(MsMapperWindow(config, scan_numbers(), folder=folder_getter())),
         'Script Editor': lambda: show_window(PythonEditor()),
         'Open a terminal': lambda: open_terminal(folder_getter()),
         'Start Jupyter (processing)': lambda: start_jupyter(get_processing_directory(folder_getter())),
